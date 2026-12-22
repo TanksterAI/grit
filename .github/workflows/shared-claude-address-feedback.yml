@@ -16,6 +16,9 @@
 # If TanksterAI/.github becomes public, delete this file and switch the
 # caller back to the shared file at the pin the rest of the org uses.
 # This file holds no secrets; it only reads inputs and named secrets.
+#
+# One change since that copy: the claude-code-action pin is v1.0.298,
+# which Claude's auto mode change needs.
 
 # Reusable Claude feedback-resolution loop.
 #
@@ -160,7 +163,7 @@ jobs:
           ref: ${{ steps.pr.outputs.ref }}
           fetch-depth: 0
 
-      - uses: anthropics/claude-code-action@2dca132ff0e0c4094ce6048b422c6915a071210b # v1.0.247
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         if: steps.pr.outputs.same-repo == 'true'
         with:
           anthropic_api_key: ${{ secrets.anthropic-api-key }}
