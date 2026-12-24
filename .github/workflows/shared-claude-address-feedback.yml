@@ -191,6 +191,8 @@ jobs:
           gh api --paginate "repos/${REPO}/pulls/${PR}/reviews" \
             --jq ".[] | {${fields}, state}" > "${snap}/reviews"
           # Thread ids and state only: no comment text is read here.
+          # The $names are GraphQL variables, not shell ones.
+          # shellcheck disable=SC2016
           gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="${PR}" -f query='
             query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
               repository(owner: $owner, name: $name) {
@@ -324,6 +326,8 @@ jobs:
           done <<< "${replies}"
           while IFS= read -r thread; do
             [ -n "${thread}" ] || continue
+            # The $names are GraphQL variables, not shell ones.
+            # shellcheck disable=SC2016
             gh api graphql -f id="${thread}" -f query='
               mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }' > /dev/null
           done <<< "${resolve}"
