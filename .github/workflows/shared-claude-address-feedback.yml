@@ -251,6 +251,7 @@ jobs:
           fetch-depth: 0
 
       - name: Hand Claude the snapshot
+        id: handoff
         if: steps.pr.outputs.same-repo == 'true' && steps.trust.outputs.trusted == 'true'
         run: |
           set -euo pipefail
@@ -258,6 +259,7 @@ jobs:
           mkdir .claude-feedback
           cp "${RUNNER_TEMP}/feedback/feedback.json" .claude-feedback/
           echo '/.claude-feedback/' >> .git/info/exclude
+          echo "start=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         if: steps.pr.outputs.same-repo == 'true' && steps.trust.outputs.trusted == 'true'
@@ -316,20 +318,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          START: ${{ steps.handoff.outputs.start }}
         run: |
           set -euo pipefail
           actions=.claude-feedback/actions.json
           snap="${RUNNER_TEMP}/feedback/feedback.json"
-          if [ ! -f "${actions}" ]; then
-            echo "::warning title=Nothing to post::Claude did not write ${actions}."
-            exit 0
-          fi
           # Every action is attempted; a failure is reported at the end.
           failed=0
           fail() {
             echo "::warning title=$1::$2"
             failed=1
           }
+          # A commit made here that the pull request does not hold was not
+          # pushed: the run fails. A head that has moved on past it is fine.
+          head=$(git rev-parse HEAD)
+          if [ "${head}" != "${START}" ]; then
+            remote=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha) || remote=""
+            status=identical
+            if [ "${remote}" != "${head}" ]; then
+              status=$(gh api "repos/${REPO}/compare/${head}...${remote}" --jq .status) || status=unknown
+            fi
+            case "${status}" in
+              identical | ahead) ;;
+              *) fail "Fix not pushed" "The pull request does not hold the commit made in this job." ;;
+            esac
+          fi
+          if [ ! -f "${actions}" ]; then
+            echo "::warning title=Nothing to post::Claude did not write ${actions}."
+            exit "${failed}"
+          fi
           # Ids are accepted only if they are in the snapshot. A reply goes to
           # the top comment of its thread: the API takes no reply to a reply.
           replies=$(jq -c --slurpfile s "${snap}" '
@@ -353,7 +370,10 @@ jobs:
               gh api "repos/${REPO}/pulls/${PR}/comments/${id}/replies" --input - > /dev/null ||
               fail "Reply failed" "Could not reply to comment ${id}."
           done <<< "${replies}"
-          if [ "$(jq -r '.comment // "" | length' "${actions}")" -gt 0 ]; then
+          kind=$(jq -r '.comment | type' "${actions}")
+          if [ "${kind}" != "null" ] && [ "${kind}" != "string" ]; then
+            fail "Comment ignored" "The comment in actions.json is not a string."
+          elif [ "$(jq -r '.comment // "" | length' "${actions}")" -gt 0 ]; then
             jq '{body: .comment}' "${actions}" |
               gh api "repos/${REPO}/issues/${PR}/comments" --input - > /dev/null ||
               fail "Comment failed" "Could not comment on the pull request."
