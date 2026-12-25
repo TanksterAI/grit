@@ -319,6 +319,9 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
           START: ${{ steps.handoff.outputs.start }}
+          # What the pinned action restores from the base branch.
+          RESTORED: >-
+            .claude .mcp.json .claude.json .gitmodules .ripgreprc CLAUDE.md CLAUDE.local.md AGENTS.md .husky
         run: |
           set -euo pipefail
           actions=.claude-feedback/actions.json
@@ -329,11 +332,15 @@ jobs:
             echo "::warning title=$1::$2"
             failed=1
           }
-          # A commit made here that the pull request does not hold was not
-          # pushed: the run fails. A head that has moved on past it is fine.
+          # Work left in this job is lost: the run fails for a commit that the
+          # pull request does not hold, and for anything not committed. A head
+          # that has moved on past the commit is fine.
+          remote="" base=""
+          if pr=$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha + " " + .base.ref'); then
+            remote="${pr%% *}" base="${pr#* }"
+          fi
           head=$(git rev-parse HEAD)
           if [ "${head}" != "${START}" ]; then
-            remote=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha) || remote=""
             status=identical
             if [ "${remote}" != "${head}" ]; then
               status=$(gh api "repos/${REPO}/compare/${head}...${remote}" --jq .status) || status=unknown
@@ -343,6 +350,38 @@ jobs:
               *) fail "Fix not pushed" "The pull request does not hold the commit made in this job." ;;
             esac
           fi
+          # Untracked and ignored files count too. The config the action
+          # restores may differ from HEAD, but only by being what the base
+          # branch has.
+          left=""
+          git diff --cached --quiet || left="Changes are staged but not committed."
+          git status --porcelain -z --no-renames --untracked-files=all \
+            --ignored --ignore-submodules=none > "${RUNNER_TEMP}/status"
+          while IFS= read -r -d '' entry; do
+            f="${entry:3}"
+            case "${f}" in .claude-feedback/* | .claude-pr/*) continue ;; esac
+            for p in ${RESTORED}; do
+              if [[ "${f}" == "${p}" || "${f}" == "${p}/"* ]] &&
+                git rev-parse -q --verify "refs/remotes/origin/${base}^{commit}" > /dev/null; then
+                # Mode, type and content must all be the base's.
+                want=$(git ls-tree "refs/remotes/origin/${base}" -- ":(literal)${f}" |
+                  awk '{ print $1, $3 }')
+                have=""
+                if [ -L "${f}" ]; then
+                  have="120000 $(printf '%s' "$(readlink "${f}")" | git hash-object --stdin)"
+                elif [ -f "${f}" ]; then
+                  mode=100644
+                  if [ -x "${f}" ]; then mode=100755; fi
+                  have="${mode} $(git hash-object -- "${f}")" || have=unreadable
+                elif [ -e "${f}" ]; then
+                  have=unreadable
+                fi
+                [ "${want}" != "${have}" ] || continue 2
+              fi
+            done
+            left="Files are left that are not committed."
+          done < "${RUNNER_TEMP}/status"
+          [ -z "${left}" ] || fail "Work not committed" "${left}"
           if [ ! -f "${actions}" ]; then
             echo "::warning title=Nothing to post::Claude did not write ${actions}."
             exit "${failed}"
