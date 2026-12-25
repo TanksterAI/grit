@@ -3,8 +3,8 @@
 # the org's sole PR reviewer -- see claude/coderabbit-pro-verdict.md and
 # infrastructure-conventions.md ("Org-wide agent PR pipeline") in the
 # Tankster AI project for the full record. claude-address-feedback.yml is
-# unaffected: it already reads and resolves CodeRabbit's review comments the
-# same way it read Claude's.
+# unaffected: it reads CodeRabbit's review comments the same way it read
+# Claude's, and leaves resolving them to the reviewer that raised them.
 #
 # PERMISSIONS -- read this before editing. It is why every run of this file
 # failed at startup, in every repository that had it, from the day it was
@@ -66,7 +66,7 @@ jobs:
   address-feedback:
     if: github.event_name == 'pull_request_review' || github.event_name == 'issue_comment'
     # Mirrors the `address` job in claude-address-feedback.yml exactly. It
-    # pushes fixes (contents), resolves review threads (pull-requests),
+    # pushes fixes (contents), replies in review threads (pull-requests),
     # comments (issues), authenticates to the Claude action (id-token) and
     # reads run state (actions).
     #

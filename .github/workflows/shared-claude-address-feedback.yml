@@ -27,8 +27,13 @@
 # Reusable Claude feedback-resolution loop.
 #
 # Fires when CodeRabbit or claude-review.yml leave comments on a PR. Reads
-# every unresolved review thread, fixes what's real, resolves what it fixed,
-# replies (without resolving) to what it disagrees with, and pushes.
+# every unresolved review thread, fixes what's real, replies to what it
+# disagrees with, and pushes.
+#
+# It never resolves a thread: the author of a fix does not judge it. As with
+# CodeRabbit, the reviewer that raised a thread checks it again after the push
+# and resolves it only if it confirms the fix. A thread that no reviewer
+# checks again stays open for a person.
 #
 # Pushing under the Claude GitHub App's own identity -- not this job's
 # default GITHUB_TOKEN -- is deliberate: GitHub does not re-run workflows on
@@ -190,7 +195,8 @@ jobs:
             --jq ".[] | {${fields}, path, line, in_reply_to_id}" > "${snap}/review_comments"
           gh api --paginate "repos/${REPO}/pulls/${PR}/reviews" \
             --jq ".[] | {${fields}, state}" > "${snap}/reviews"
-          # Thread ids and state only: no comment text is read here.
+          # Thread ids and state only, so that Claude skips resolved threads: no
+          # comment text is read here.
           # The $names are GraphQL variables, not shell ones.
           # shellcheck disable=SC2016
           gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="${PR}" -f query='
@@ -245,7 +251,6 @@ jobs:
           fetch-depth: 0
 
       - name: Hand Claude the snapshot
-        id: handoff
         if: steps.pr.outputs.same-repo == 'true' && steps.trust.outputs.trusted == 'true'
         run: |
           set -euo pipefail
@@ -253,7 +258,6 @@ jobs:
           mkdir .claude-feedback
           cp "${RUNNER_TEMP}/feedback/feedback.json" .claude-feedback/
           echo '/.claude-feedback/' >> .git/info/exclude
-          echo "start=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         if: steps.pr.outputs.same-repo == 'true' && steps.trust.outputs.trusted == 'true'
@@ -271,18 +275,17 @@ jobs:
             identifies a real issue, from CodeRabbit or from your own prior
             review, fix it in the code.
 
-            You do not reply to or resolve anything yourself. Before you
+            You do not post replies yourself, and you never resolve a thread:
+            the reviewer that raised it checks your push and decides. Before you
             finish, always write .claude-feedback/actions.json, which a later
             step applies. Write it even when you fix and push nothing, and after
             the push when there is one:
             {"replies": [{"comment_id": 1, "body": "..."}],
-             "resolve": ["thread id"],
              "comment": "one optional comment on the pull request"}
             Use only ids from feedback.json. "replies" takes only ids listed
             under review_comments; answer anything under issue_comments or
-            reviews in "comment". For a thread you fixed, put its id in
-            "resolve". If a comment is a false positive or out of scope, reply
-            explaining why instead of resolving it.
+            reviews in "comment". If a comment is a false positive or out of
+            scope, reply explaining why.
 
             Do not merge or rebase. If the branch is behind its base or
             conflicts with it, say so in "comment" and
@@ -307,16 +310,12 @@ jobs:
             --disallowedTools
             "Bash(gh:*),WebFetch,WebSearch"
 
-      - name: Reply to and resolve the threads
+      - name: Post the replies
         if: steps.pr.outputs.same-repo == 'true' && steps.trust.outputs.trusted == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-          START: ${{ steps.handoff.outputs.start }}
-          # What the pinned action restores from the base branch.
-          RESTORED: >-
-            .claude .mcp.json .claude.json .gitmodules .ripgreprc CLAUDE.md CLAUDE.local.md AGENTS.md .husky
         run: |
           set -euo pipefail
           actions=.claude-feedback/actions.json
@@ -340,91 +339,12 @@ jobs:
             | (.replies // [])[]
             | $top[.comment_id | tostring] as $id | select($id != null)
             | {comment_id: $id, body}' "${actions}")
-          resolve=$(jq -r --slurpfile s "${snap}" '($s[0].threads | map(.id)) as $ok
-            | (.resolve // [])[] | select(type == "string") | select(. as $t | $ok | index([$t]))' "${actions}")
           rejected=$(jq -r --slurpfile s "${snap}" '
             ($s[0].review_comments | map(.id | tostring)) as $c
-            | ($s[0].threads | map(.id)) as $t
-            | ([(.replies // [])[] | select(.comment_id | tostring | IN($c[]) | not)]
-               + [(.resolve // [])[] | select(IN($t[]) | not)]) | length' "${actions}")
+            | [(.replies // [])[] | select(.comment_id | tostring | IN($c[]) | not)]
+            | length' "${actions}")
           if [ "${rejected}" -gt 0 ]; then
-            echo "::warning title=Entries ignored::${rejected} entries in actions.json name no review comment or thread in the snapshot."
-          fi
-          # A thread is resolved only for work that is published. This is
-          # settled before replying, so that the step's own replies do not
-          # count as new comments.
-          if [ -n "${resolve}" ]; then
-            why="" remote="" base=""
-            if pr=$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha + " " + .base.ref'); then
-              remote="${pr%% *}" base="${pr#* }"
-            fi
-            head=$(git rev-parse HEAD)
-            if [ "${head}" != "${remote}" ]; then
-              why="The head of the pull request is not the commit in this job."
-            elif ! git merge-base --is-ancestor "${START}" "${head}"; then
-              why="The commits Claude started from are no longer all on the branch."
-            elif ! git diff --cached --quiet; then
-              why="Changes are staged but not committed."
-            else
-              # Nothing may be left behind, untracked and ignored files
-              # included. The config the action restores may differ from HEAD,
-              # but only by being what the base branch has.
-              git status --porcelain -z --no-renames --untracked-files=all \
-                --ignored --ignore-submodules=none > "${RUNNER_TEMP}/status"
-              while IFS= read -r -d '' entry; do
-                f="${entry:3}"
-                case "${f}" in .claude-feedback/* | .claude-pr/*) continue ;; esac
-                for p in ${RESTORED}; do
-                  if [[ "${f}" == "${p}" || "${f}" == "${p}/"* ]] &&
-                    git rev-parse -q --verify "refs/remotes/origin/${base}^{commit}" > /dev/null; then
-                    # Mode, type and content must all be the base's.
-                    want=$(git ls-tree "refs/remotes/origin/${base}" -- ":(literal)${f}" |
-                      awk '{ print $1, $3 }')
-                    have=""
-                    if [ -L "${f}" ]; then
-                      have="120000 $(printf '%s' "$(readlink "${f}")" | git hash-object --stdin)"
-                    elif [ -f "${f}" ]; then
-                      mode=100644
-                      if [ -x "${f}" ]; then mode=100755; fi
-                      have="${mode} $(git hash-object -- "${f}")" || have=unreadable
-                    elif [ -e "${f}" ]; then
-                      have=unreadable
-                    fi
-                    [ "${want}" != "${have}" ] || continue 2
-                  fi
-                done
-                why="Files are left that are not committed."
-              done < "${RUNNER_TEMP}/status"
-            fi
-            if [ -z "${why}" ]; then
-              gh api --paginate "repos/${REPO}/pulls/${PR}/comments" \
-                --jq '.[] | {id, in_reply_to_id, body}' > "${RUNNER_TEMP}/live" ||
-                why="The threads could not be read again."
-            fi
-            if [ -n "${why}" ]; then
-              fail "Threads left open" "${why}"
-              resolve=""
-            else
-              # Each thread also needs a published change to its own file, and
-              # no comment that is new or edited since the snapshot.
-              changed=$(git diff --name-only --no-renames -z "${START}" "${head}" |
-                jq -Rs 'split("\u0000") | map(select(. != ""))')
-              asked=$(jq -Rs 'split("\n") | map(select(. != "")) | unique' <<< "${resolve}")
-              resolve=$(jq -rn --argjson asked "${asked}" --argjson changed "${changed}" \
-                --slurpfile s "${snap}" --slurpfile live "${RUNNER_TEMP}/live" '
-                ($s[0].review_comments | map({key: (.id | tostring), value: .}) | from_entries) as $seen
-                | $s[0].threads[] | select(.id as $t | $asked | index([$t]))
-                | .comment_id as $top
-                | select($seen[$top | tostring].path as $p | $changed | index([$p]))
-                | select(all($live[] | select((.in_reply_to_id // .id) == $top);
-                    $seen[.id | tostring].body == .body))
-                | .id')
-              left=$(jq -rn --argjson asked "${asked}" --arg kept "${resolve}" \
-                '$asked - ($kept | split("\n")) | length')
-              if [ "${left}" -gt 0 ]; then
-                echo "::warning title=Threads left open::${left} threads have no published change to their file, or have newer comments."
-              fi
-            fi
+            echo "::warning title=Entries ignored::${rejected} replies in actions.json name no review comment in the snapshot."
           fi
           while IFS= read -r reply; do
             [ -n "${reply}" ] || continue
@@ -433,14 +353,6 @@ jobs:
               gh api "repos/${REPO}/pulls/${PR}/comments/${id}/replies" --input - > /dev/null ||
               fail "Reply failed" "Could not reply to comment ${id}."
           done <<< "${replies}"
-          while IFS= read -r thread; do
-            [ -n "${thread}" ] || continue
-            # The $names are GraphQL variables, not shell ones.
-            # shellcheck disable=SC2016
-            gh api graphql -f id="${thread}" -f query='
-              mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }' > /dev/null ||
-              fail "Resolve failed" "Could not resolve thread ${thread}."
-          done <<< "${resolve}"
           if [ "$(jq -r '.comment // "" | length' "${actions}")" -gt 0 ]; then
             jq '{body: .comment}' "${actions}" |
               gh api "repos/${REPO}/issues/${PR}/comments" --input - > /dev/null ||
