@@ -377,12 +377,18 @@ jobs:
                 for p in ${RESTORED}; do
                   if [[ "${f}" == "${p}" || "${f}" == "${p}/"* ]] &&
                     git rev-parse -q --verify "refs/remotes/origin/${base}^{commit}" > /dev/null; then
-                    want=$(git rev-parse -q --verify "refs/remotes/origin/${base}:${f}") || want=""
+                    # Mode, type and content must all be the base's.
+                    want=$(git ls-tree "refs/remotes/origin/${base}" -- ":(literal)${f}" |
+                      awk '{ print $1, $3 }')
                     have=""
                     if [ -L "${f}" ]; then
-                      have=$(printf '%s' "$(readlink "${f}")" | git hash-object --stdin)
+                      have="120000 $(printf '%s' "$(readlink "${f}")" | git hash-object --stdin)"
+                    elif [ -f "${f}" ]; then
+                      mode=100644
+                      if [ -x "${f}" ]; then mode=100755; fi
+                      have="${mode} $(git hash-object -- "${f}")" || have=unreadable
                     elif [ -e "${f}" ]; then
-                      have=$(git hash-object -- "${f}") || have=unreadable
+                      have=unreadable
                     fi
                     [ "${want}" != "${have}" ] || continue 2
                   fi
