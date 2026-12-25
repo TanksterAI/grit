@@ -413,8 +413,8 @@ jobs:
                 | select(all($live[] | select((.in_reply_to_id // .id) == $top);
                     $seen[.id | tostring].body == .body))
                 | .id')
-              left=$(jq -rn --argjson asked "${asked}" --arg done "${resolve}" \
-                '$asked - ($done | split("\n")) | length')
+              left=$(jq -rn --argjson asked "${asked}" --arg kept "${resolve}" \
+                '$asked - ($kept | split("\n")) | length')
               if [ "${left}" -gt 0 ]; then
                 echo "::warning title=Threads left open::${left} threads have no published change to their file, or have newer comments."
               fi
