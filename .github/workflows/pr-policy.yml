@@ -1,0 +1,24 @@
+# The organisation's trunk-based and XP checks on a pull request (size, branch age,
+# tests with change), defined in TanksterAI/.github. Advisory: it reports and never
+# fails, and it is not a required check. The organisation variable CI_QUALITY_LANE
+# can raise the lane to enforce.
+name: pr-policy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+
+concurrency:
+  group: pr-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-policy:
+    uses: TanksterAI/.github/.github/workflows/pr-policy.yml@v1
+    with:
+      lane: advisory
+      # Public repository: always a GitHub-hosted runner, never CI_RUNNER.
+      runs-on: ubuntu-latest
