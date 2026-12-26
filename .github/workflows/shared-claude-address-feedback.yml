@@ -602,10 +602,10 @@ jobs:
           if [ "${rejected}" -gt 0 ]; then
             echo "::warning title=Entries ignored::${rejected} replies in actions.json name no review comment in the snapshot."
           fi
-          # A failed check above means the pull request may not hold the work the
-          # replies and comment describe, so a notice is posted in place of each.
+          # After a failed check, or with the pull request unread, it may not hold
+          # the work the replies and comment describe: a notice replaces each.
           notice=""
-          [ "${failed}" -eq 0 ] ||
+          { [ "${failed}" -eq 0 ] && [ -n "${base}" ]; } ||
             notice="This run's changes could not be confirmed on this pull request, so the reply written for them is not posted. See the workflow run."
           while IFS= read -r reply; do
             [ -n "${reply}" ] || continue
