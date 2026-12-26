@@ -230,7 +230,7 @@ jobs:
               "action.yaml", ".coderabbit.yaml", ".coderabbit.yml", ".gitleaks.toml",
               ".gitleaksignore", "osv-scanner.toml", "rust-toolchain", "rust-toolchain.toml",
               ".cursorrules", ".windsurfrules", ".clinerules", ".rules", "gemini.md", "agent.md",
-              "review.md", ".gemini", ".greptile", ".agents",
+              "review.md", ".gemini", ".greptile", ".agents", ".codex",
           }
           FILES, BYTES = {"100644", "100755"}, 4_000_000
 
@@ -241,8 +241,9 @@ jobs:
 
 
           def git(*args, data=None, **env):
-              done = subprocess.run(["git", *args], input=data, capture_output=True,
-                                    env={**os.environ, **env})
+              # No hook of the checkout or the runner is run.
+              done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], input=data,
+                                    capture_output=True, env={**os.environ, **env})
               if done.returncode:
                   refuse(f"git {args[0]} failed: {ascii(done.stderr.decode(errors='replace'))}")
               return done.stdout
@@ -263,6 +264,8 @@ jobs:
                   tree[name.decode(errors="surrogateescape")] = meta.split()[0].decode()
 
           checked, total = {}, 0
+          # Every name on the branch and every name accepted so far, by its folded case.
+          folded = {name.casefold(): name for name in tree}
           for entry in files:
               path, mode = entry["path"], entry["mode"]
               shown, parts = ascii(path), path.split("/")
@@ -277,6 +280,9 @@ jobs:
               if any(tree.get(a, "040000") != "040000" for a in above) or \
                       tree.get(path, mode) not in FILES or path in checked:
                   refuse(f"Would replace a link, folder or repository: {shown}")
+              for name in ("/".join(parts[:i]) for i in range(1, len(parts) + 1)):
+                  if name not in tree and folded.setdefault(name.casefold(), name) != name:
+                      refuse(f"Differs only in letter case from another path: {shown}")
               content = base64.b64decode(entry["content"], validate=True)
               total += len(content)
               checked[path] = (mode, content)
