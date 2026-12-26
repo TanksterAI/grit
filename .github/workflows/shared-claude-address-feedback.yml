@@ -212,6 +212,8 @@ jobs:
           # Asked again here, just before the push.
           state=$(gh api "repos/${REPO}/pulls/${PR}" --jq .state)
           [ "${state}" = open ] || { echo "::error::The pull request is no longer open."; exit 1; }
+          # Nothing below needs the job's token.
+          unset GH_TOKEN
           python3 -I - <<'PY'
           import base64, json, os, subprocess, sys, tempfile
 
@@ -227,6 +229,8 @@ jobs:
               ".lefthook.yml", "lefthook-local.yml", ".pre-commit-config.yaml", "action.yml",
               "action.yaml", ".coderabbit.yaml", ".coderabbit.yml", ".gitleaks.toml",
               ".gitleaksignore", "osv-scanner.toml", "rust-toolchain", "rust-toolchain.toml",
+              ".cursorrules", ".windsurfrules", ".clinerules", ".rules", "gemini.md", "agent.md",
+              "review.md", ".gemini", ".greptile", ".agents",
           }
           FILES, BYTES = {"100644", "100755"}, 4_000_000
 
@@ -340,7 +344,7 @@ jobs:
           # What Claude wrote is posted with its @-mentions broken by a zero-width
           # space, so that it addresses no account or bot.
           quiet='def quiet: if type == "string"
-            then gsub("&(commat|#0*64|#[xX]0*40);"; "@") | gsub("@"; "@\u200b")
+            then gsub("&(commat;|#0*64(?![0-9]);?|#[xX]0*40(?![0-9a-fA-F]);?)"; "@") | gsub("@"; "@\u200b")
             else null end;'
           gh api --paginate "repos/${REPO}/pulls/${PR}/comments" \
             --jq '.[] | {id, in_reply_to_id}' > "${RUNNER_TEMP}/comments"
