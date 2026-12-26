@@ -277,19 +277,41 @@ jobs:
           mkdir "${dir}"
           printf '%s\n' "${BRANCH}" > "${dir}/branch"
           printf '%s\n' "${DEFAULT_BRANCH}" > "${dir}/default-branch"
+          # The repository and work tree every call of the script uses.
+          git rev-parse --absolute-git-dir > "${dir}/git-dir"
+          git rev-parse --show-toplevel > "${dir}/work-tree"
           cat > "${dir}/pr-git" <<'WRAPPER'
           #!/usr/bin/env bash
           # The git commands Claude may run in this job, with the arguments each takes.
           set -euo pipefail
           die() { echo "pr-git: $*" >&2; exit 2; }
-          # Hooks and the file system monitor named by the repository are not run.
-          g() { git --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat "$@"; }
+          # Every git call uses the repository and work tree recorded before Claude
+          # started, from whichever folder of the checkout it is made, and runs no
+          # hook, monitor, pager or background maintenance.
+          here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+          gitdir=$(cat -- "${here}/git-dir")
+          top=$(cat -- "${here}/work-tree")
+          unset GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+            GIT_NAMESPACE GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS
+          g() {
+            git --git-dir="${gitdir}" --work-tree="${top}" --no-pager --literal-pathspecs \
+              -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat \
+              -c safe.bareRepository=explicit -c submodule.recurse=false \
+              -c gc.auto=0 -c maintenance.auto=false -c log.showSignature=false "$@"
+          }
+          cwd=$(pwd -P)
+          case "${cwd}/" in
+            "${gitdir}/"*) die "run this from the checkout, not from .git" ;;
+            "${top}/"*) ;;
+            *) die "run this from inside the checkout" ;;
+          esac
+          # The checkout holds one repository: with another .git, nothing is run.
+          nested=$(find "${top}" -path "${top}/.git" -prune -o -iname .git -print -quit)
+          [ -z "${nested}" ] || die "another .git is inside the checkout: ${nested}"
           # Revisions and paths only: no options or pathspec magic. A path stays in
           # the checkout and out of .git, and no part of it is a symlink.
           plain() {
-            local a rest part seen top real
-            top=$(g rev-parse --show-toplevel)
-            top=$(realpath -e -- "${top}")
+            local a rest part seen real
             for a in "$@"; do
               case "${a}" in
                 --) continue ;;
@@ -316,6 +338,18 @@ jobs:
           }
           cmd="${1:-}"
           [ "$#" -eq 0 ] || shift
+          # No filter from any settings file is run. add stops on a file that needs
+          # one, so that it is never stored unfiltered.
+          required=false
+          [ "${cmd}" != add ] || required=true
+          n="${GIT_CONFIG_COUNT:-0}"
+          while IFS= read -r -d '' key; do
+            for pair in clean= smudge= process= "required=${required}"; do
+              export "GIT_CONFIG_KEY_${n}=${key%.*}.${pair%%=*}" "GIT_CONFIG_VALUE_${n}=${pair#*=}"
+              n=$((n + 1))
+            done
+          done < <(g config -z --name-only --get-regexp '^filter\.')
+          export GIT_CONFIG_COUNT="${n}"
           opts=()
           case "${cmd}" in
             status)
@@ -431,6 +465,19 @@ jobs:
           set -euo pipefail
           actions=.claude-feedback/actions.json
           snap="${RUNNER_TEMP}/feedback/feedback.json"
+          # The git calls below run no hook, monitor or filter named by settings.
+          git() {
+            command git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+              -c safe.bareRepository=explicit -c submodule.recurse=false "$@"
+          }
+          n="${GIT_CONFIG_COUNT:-0}"
+          while IFS= read -r -d '' key; do
+            for pair in clean= smudge= process= required=false; do
+              export "GIT_CONFIG_KEY_${n}=${key%.*}.${pair%%=*}" "GIT_CONFIG_VALUE_${n}=${pair#*=}"
+              n=$((n + 1))
+            done
+          done < <(git config -z --name-only --get-regexp '^filter\.')
+          export GIT_CONFIG_COUNT="${n}"
           # Every action is attempted; a failure is reported at the end.
           failed=0
           fail() {
@@ -460,8 +507,14 @@ jobs:
           # branch has.
           left=""
           git diff --cached --quiet || left="Changes are staged but not committed."
+          # The checkout holds one repository: another .git is reported.
+          submodules=none
+          if [ -n "$(find . -path ./.git -prune -o -iname .git -print -quit)" ]; then
+            submodules=all
+            left="Another .git is inside the checkout."
+          fi
           git status --porcelain -z --no-renames --untracked-files=all \
-            --ignored --ignore-submodules=none > "${RUNNER_TEMP}/status"
+            --ignored --ignore-submodules="${submodules}" > "${RUNNER_TEMP}/status"
           while IFS= read -r -d '' entry; do
             f="${entry:3}"
             case "${f}" in .claude-feedback/* | .claude-pr/*) continue ;; esac
