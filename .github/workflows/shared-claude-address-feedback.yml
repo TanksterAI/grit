@@ -25,6 +25,10 @@
 # change as proposed for the shared file in TanksterAI/.github.
 #
 # Fourth: Claude only reads and edits files; a second job publishes them.
+#
+# Fifth, not in the source, whose action pin does not do this: a package.json
+# that the pinned action replaced with the base branch's commands is not taken
+# as Claude's change (tests/feedback-trust).
 
 # Reusable Claude feedback-resolution loop.
 #
@@ -521,6 +525,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # What the pinned action restores from the base branch.
           RESTORED: >-
             .claude .mcp.json .claude.json .gitmodules .ripgreprc CLAUDE.md CLAUDE.local.md AGENTS.md .husky
@@ -568,6 +573,25 @@ jobs:
               return found
 
 
+          def as_the_action_writes_it(path, branch):
+              """The blob the action leaves if it replaces this package.json with one carrying that branch's commands."""
+              shown = subprocess.run(["git", "cat-file", "blob", f"refs/remotes/origin/{branch}:{path}"],
+                                     cwd=root, capture_output=True)
+              try:
+                  mine = json.loads(read(path)[1].decode().lstrip("\ufeff \t\r\n"))
+                  theirs = json.loads(shown.stdout.decode().lstrip("\ufeff \t\r\n")) if not shown.returncode else None
+                  for field in ("name", "bin", "directories", "workspaces"):
+                      if theirs is None and field == "name":
+                          continue
+                      if field in (theirs or {}):
+                          mine[field] = theirs[field]
+                      else:
+                          mine.pop(field, None)
+                  return blob((json.dumps(mine, indent=2, ensure_ascii=False) + "\n").encode())
+              except (ValueError, TypeError, AttributeError):
+                  return None
+
+
           if sys.argv[1] == "before":
               # The action puts these back to the base branch's version before
               # Claude starts, so that version is not a change of Claude's.
@@ -580,14 +604,31 @@ jobs:
                       meta, name = entry.split(b"\t", 1)
                       mode, _, oid = meta.decode().split()
                       base[os.fsdecode(name)] = [mode, oid]
+              files = state()
+              # The action takes these from the base branch, or for some authors from the default branch.
+              branches = [b for b in (os.environ["BASE"], os.environ.get("DEFAULT_BRANCH")) if b]
+              manifests = {path: [as_the_action_writes_it(path, branch) for branch in branches]
+                           for path, (mode, _) in files.items()
+                           if os.path.basename(path).casefold() == "package.json" and mode != "120000"}
               with open(record, "w") as out:
-                  json.dump({"files": state(), "base": base}, out)
+                  json.dump({"files": files, "base": base, "manifests": manifests}, out)
               sys.exit(0)
 
           with open(record) as source:
               before = json.load(source)
           changed = [path for path, now in sorted(state().items())
                      if now != before["files"].get(path) and now != before["base"].get(path)]
+          # The action keeps a copy under .claude-pr/ of each package.json it replaced. Its
+          # replacement is not Claude's change. Anything else in such a file cannot be told
+          # apart from the replacement, so nothing is handed over.
+          for path in [p for p in changed if os.path.basename(p).casefold() == "package.json"
+                       and os.path.lexists(os.path.join(root, ".claude-pr", p))]:
+              mode, data = read(path)
+              if mode != before["files"].get(path, [None])[0] or blob(data) not in before["manifests"].get(path, []):
+                  sys.exit("::error title=Not handed over::A package.json that the action replaced was changed further, "
+                           "or could not be matched. A person has to make this change.")
+              print("::notice title=Left as it is::A package.json holds only the action's replacement.")
+              changed.remove(path)
           if len(changed) > 200 or sum(os.lstat(os.path.join(root, p)).st_size for p in changed) > 4_000_000:
               sys.exit("::error title=Too much to hand over::More than 200 files or 4 MB changed.")
           files, contents = [], []
