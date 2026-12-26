@@ -308,13 +308,12 @@ jobs:
           # The checkout holds one repository: with another .git, nothing is run.
           nested=$(find "${top}" -path "${top}/.git" -prune -o -iname .git -print -quit)
           [ -z "${nested}" ] || die "another .git is inside the checkout: ${nested}"
-          # Revisions and paths only: no options or pathspec magic. A path stays in
-          # the checkout and out of .git, and no part of it is a symlink.
+          # No options or pathspec magic. A path stays in the checkout and out of
+          # .git, and no part of it is a symlink.
           plain() {
             local a rest part seen real
             for a in "$@"; do
               case "${a}" in
-                --) continue ;;
                 "") die "empty argument" ;;
                 -*) die "option not allowed: ${a}" ;;
                 :*) die "pathspec magic not allowed: ${a}" ;;
@@ -334,6 +333,38 @@ jobs:
                 "${top}/"*) ;;
                 *) die "outside the checkout: ${a}" ;;
               esac
+            done
+          }
+          # Sets revs and paths from the arguments of diff, log and show. Revisions
+          # come first and are read from the repository; the rest are paths, and get
+          # the path checks. git is handed the two apart, so a file named like a
+          # revision changes neither.
+          split() {
+            local a separated=false
+            revs=() paths=()
+            for a in "$@"; do
+              if [ "${a}" = -- ] && [ "${separated}" = false ]; then
+                [ "${#paths[@]}" -eq 0 ] || die "not a revision: ${paths[0]}"
+                separated=true
+                continue
+              fi
+              if [ "${separated}" = false ] && [ "${#paths[@]}" -eq 0 ]; then
+                case "${a}" in
+                  "" | -* | :*) ;;
+                  *)
+                    if g rev-parse --end-of-options "${a}" -- > /dev/null 2>&1; then
+                      revs+=("${a}")
+                      continue
+                    fi ;;
+                esac
+              fi
+              paths+=("${a}")
+            done
+            plain "${paths[@]}"
+            [ "${separated}" = false ] || return 0
+            for a in "${paths[@]}"; do
+              [ -e "${a}" ] || [ -L "${a}" ] ||
+                die "neither a revision nor a file: ${a} (put -- before a path that is not on disk)"
             done
           }
           cmd="${1:-}"
@@ -366,15 +397,25 @@ jobs:
                   *) break ;;
                 esac
               done
-              plain "$@"
-              g "${cmd}" --no-ext-diff --no-textconv "${opts[@]}" "$@" ;;
+              split "$@"
+              g "${cmd}" --no-ext-diff --no-textconv "${opts[@]}" "${revs[@]}" -- "${paths[@]}" ;;
             add | rm | mv)
+              # A -- from the caller ends the options, as the one given below does.
+              separated=false
+              for a in "$@"; do
+                shift
+                if [ "${a}" = -- ] && [ "${separated}" = false ]; then
+                  separated=true
+                else
+                  set -- "$@" "${a}"
+                fi
+              done
               [ "$#" -gt 0 ] || die "${cmd} needs a path"
               plain "$@"
               # A move into a directory also writes <directory>/<name>.
               if [ "${cmd}" = mv ] && [ "$#" -gt 1 ] && [ -d "${!#}" ]; then
                 for src in "${@:1:$#-1}"; do
-                  [ "${src}" = -- ] || plain "${!#%/}/$(basename -- "${src}")"
+                  plain "${!#%/}/$(basename -- "${src}")"
                 done
               fi
               g "${cmd}" -- "$@" ;;
@@ -434,7 +475,8 @@ jobs:
             Run git only through this script:
             ${{ runner.temp }}/pr-git/pr-git <command>
             The commands are status; diff, log and show (revisions and paths,
-            --stat; diff --cached; log --oneline and -n <number>); add, rm and
+            --stat; diff --cached; log --oneline and -n <number>; -- goes before a
+            path that is not on disk or also names a revision); add, rm and
             mv (paths); commit -m "<message>"; and push, with no arguments,
             which pushes HEAD to this pull request's branch.
             A path may not go through a symlink.
@@ -560,10 +602,15 @@ jobs:
           if [ "${rejected}" -gt 0 ]; then
             echo "::warning title=Entries ignored::${rejected} replies in actions.json name no review comment in the snapshot."
           fi
+          # A failed check above means the pull request may not hold the work the
+          # replies and comment describe, so a notice is posted in place of each.
+          notice=""
+          [ "${failed}" -eq 0 ] ||
+            notice="This run's changes could not be confirmed on this pull request, so the reply written for them is not posted. See the workflow run."
           while IFS= read -r reply; do
             [ -n "${reply}" ] || continue
             id=$(jq -r .comment_id <<< "${reply}")
-            jq '{body}' <<< "${reply}" |
+            jq --arg notice "${notice}" '{body: (if $notice == "" then .body else $notice end)}' <<< "${reply}" |
               gh api "repos/${REPO}/pulls/${PR}/comments/${id}/replies" --input - > /dev/null ||
               fail "Reply failed" "Could not reply to comment ${id}."
           done <<< "${replies}"
@@ -571,7 +618,7 @@ jobs:
           if [ "${kind}" != "null" ] && [ "${kind}" != "string" ]; then
             fail "Comment ignored" "The comment in actions.json is not a string."
           elif [ "$(jq -r '.comment // "" | length' "${actions}")" -gt 0 ]; then
-            jq '{body: .comment}' "${actions}" |
+            jq --arg notice "${notice}" '{body: (if $notice == "" then .comment else $notice end)}' "${actions}" |
               gh api "repos/${REPO}/issues/${PR}/comments" --input - > /dev/null ||
               fail "Comment failed" "Could not comment on the pull request."
           fi
