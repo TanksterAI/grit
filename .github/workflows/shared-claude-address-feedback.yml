@@ -160,8 +160,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          head=$(gh api "repos/${REPO}/pulls/${PR}" --jq '[(.head.repo.full_name // ""), .head.ref, .head.sha] | @tsv')
-          IFS=$'\t' read -r repo ref sha <<< "${head}"
+          head=$(gh api "repos/${REPO}/pulls/${PR}" --jq '[.state, (.head.repo.full_name // ""), .head.ref, .head.sha] | @tsv')
+          IFS=$'\t' read -r state repo ref sha <<< "${head}"
+          [ "${state}" = open ] || { echo "::error::The pull request is no longer open."; exit 1; }
           [ "${repo}" = "${REPO}" ] || { echo "::error::Not a branch of this repository."; exit 1; }
           [ "${sha}" = "${START}" ] || { echo "::error::The branch moved while Claude worked."; exit 1; }
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
@@ -180,7 +181,8 @@ jobs:
 
       # A push by the job's own GITHUB_TOKEN starts no workflows, so the fix
       # would get no CI and no review. The push uses a Claude GitHub App token,
-      # from the same exchange claude-code-action makes, limited to contents.
+      # from the same exchange claude-code-action makes; the request asks for
+      # contents only.
       - name: Get the push token
         id: token
         run: |
@@ -200,16 +202,21 @@ jobs:
       - name: Publish the changes
         id: publish
         env:
+          GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.branch.outputs.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PUSH_URL: ${{ github.server_url }}/${{ github.repository }}.git
           TOKEN: ${{ steps.token.outputs.token }}
         run: |
+          set -euo pipefail
+          # Asked again here, just before the push.
+          state=$(gh api "repos/${REPO}/pulls/${PR}" --jq .state)
+          [ "${state}" = open ] || { echo "::error::The pull request is no longer open."; exit 1; }
           python3 -I - <<'PY'
           import base64, json, os, subprocess, sys, tempfile
 
-          # Paths that git, Claude Code, editors, package managers or CI load as
-          # configuration. A change under any of these names is for a person.
+          # Paths that git, Claude Code, editors, package managers, CI, reviewers
+          # or scanners load as configuration. A change under any of these names is for a person.
           PROTECTED = {
               ".git", "git~1", ".github", ".husky", ".githooks", ".gitmodules", ".gitattributes",
               ".gitconfig", ".lfsconfig", ".claude", ".claude.json", ".claude-pr",
@@ -218,7 +225,8 @@ jobs:
               ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml", ".cargo", ".vscode",
               ".devcontainer", ".idea", ".cursor", "lefthook.yml", "lefthook.yaml",
               ".lefthook.yml", "lefthook-local.yml", ".pre-commit-config.yaml", "action.yml",
-              "action.yaml",
+              "action.yaml", ".coderabbit.yaml", ".coderabbit.yml", ".gitleaks.toml",
+              ".gitleaksignore", "osv-scanner.toml", "rust-toolchain", "rust-toolchain.toml",
           }
           FILES, BYTES = {"100644", "100755"}, 4_000_000
 
@@ -295,7 +303,11 @@ jobs:
               basic = base64.b64encode(f"x-access-token:{os.environ['TOKEN']}".encode()).decode()
               auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
                       "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
-          git("push", "--no-follow-tags", os.environ["PUSH_URL"], f"{commit}:refs/heads/{branch}", **auth)
+          # The lease takes the push only while the branch is still at the start commit,
+          # so a deleted or rewound branch is left as it is. The new commit's parent is
+          # that commit, so the push only ever adds to the branch.
+          git("push", "--no-follow-tags", f"--force-with-lease=refs/heads/{branch}:{start}",
+              os.environ["PUSH_URL"], f"{commit}:refs/heads/{branch}", **auth)
           print(f"Published {commit} to {ascii(branch)}.")
           PY
 
@@ -325,6 +337,11 @@ jobs:
           # Ids are accepted only if they name a review comment on this pull
           # request. A reply goes to the top comment of its thread: the API takes
           # no reply to a reply.
+          # What Claude wrote is posted with its @-mentions broken by a zero-width
+          # space, so that it addresses no account or bot.
+          quiet='def quiet: if type == "string"
+            then gsub("&(commat|#0*64|#[xX]0*40);"; "@") | gsub("@"; "@\u200b")
+            else null end;'
           gh api --paginate "repos/${REPO}/pulls/${PR}/comments" \
             --jq '.[] | {id, in_reply_to_id}' > "${RUNNER_TEMP}/comments"
           replies=$(jq -c --slurpfile c "${RUNNER_TEMP}/comments" '
@@ -343,7 +360,7 @@ jobs:
           while IFS= read -r reply; do
             [ -n "${reply}" ] || continue
             id=$(jq -r .comment_id <<< "${reply}")
-            jq --arg notice "${notice}" '{body: (if $notice == "" then .body else $notice end)}' <<< "${reply}" |
+            jq --arg notice "${notice}" "${quiet}"'{body: (if $notice == "" then (.body | quiet) else $notice end)}' <<< "${reply}" |
               gh api "repos/${REPO}/pulls/${PR}/comments/${id}/replies" --input - > /dev/null ||
               fail "Reply failed" "Could not reply to comment ${id}."
           done <<< "${replies}"
@@ -351,7 +368,7 @@ jobs:
           if [ "${kind}" != "null" ] && [ "${kind}" != "string" ]; then
             fail "Comment ignored" "The comment in actions.json is not a string."
           elif [ "$(jq -r '.actions.comment // "" | length' "${handoff}")" -gt 0 ]; then
-            jq --arg notice "${notice}" '{body: (if $notice == "" then .actions.comment else $notice end)}' "${handoff}" |
+            jq --arg notice "${notice}" "${quiet}"'{body: (if $notice == "" then (.actions.comment | quiet) else $notice end)}' "${handoff}" |
               gh api "repos/${REPO}/issues/${PR}/comments" --input - > /dev/null ||
               fail "Comment failed" "Could not comment on the pull request."
           fi
@@ -612,8 +629,8 @@ jobs:
 
             That step publishes nothing at all if any change is to a
             configuration path such as .github, .claude, .husky, .mcp.json,
-            CLAUDE.md or a git settings file. Do not edit those; say in your
-            reply that a person has to.
+            CLAUDE.md, a git settings file, or reviewer or scanner settings. Do
+            not edit those; say in your reply that a person has to.
 
             You do not post replies yourself, and you never resolve a thread:
             the reviewer that raised it checks the push and decides. Before you
