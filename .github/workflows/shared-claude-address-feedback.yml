@@ -234,7 +234,8 @@ jobs:
               "action.yaml", ".coderabbit.yaml", ".coderabbit.yml", ".gitleaks.toml",
               ".gitleaksignore", "osv-scanner.toml", "rust-toolchain", "rust-toolchain.toml",
               ".cursorrules", ".windsurfrules", ".clinerules", ".rules", "gemini.md", "agent.md",
-              "review.md", ".gemini", ".greptile", ".agents", ".codex",
+              "review.md", ".gemini", ".greptile", ".agents", ".codex", ".semgrepignore",
+              ".trivyignore", ".yarn",
           }
           FILES, BYTES = {"100644", "100755"}, 4_000_000
 
@@ -348,8 +349,8 @@ jobs:
           notice=""
           [ "${PUBLISHED}" = success ] ||
             notice="This run's changes were not published to this pull request, so the reply written for them is not posted. See the workflow run."
-          # Ids are accepted only if they name a review comment on this pull
-          # request. A reply goes to the top comment of its thread: the API takes
+          # Ids are accepted only if they name a review comment in the snapshot
+          # that is still on this pull request. A reply goes to the top comment of its thread: the API takes
           # no reply to a reply.
           # What Claude wrote is posted with its @-mentions broken by a zero-width
           # space, so that it addresses no account or bot.
@@ -361,15 +362,19 @@ jobs:
           replies=$(jq -c --slurpfile c "${RUNNER_TEMP}/comments" '
             ($c | map({key: (.id | tostring), value: (.in_reply_to_id // .id)})
                 | from_entries) as $top
+            | ((.review_comments // []) | map(tostring)) as $seen
             | (.actions.replies // [])[]
+            | select(.comment_id | tostring | IN($seen[]))
             | $top[.comment_id | tostring] as $id | select($id != null)
             | {comment_id: $id, body}' "${handoff}")
           rejected=$(jq -r --slurpfile c "${RUNNER_TEMP}/comments" '
             ($c | map(.id | tostring)) as $known
-            | [(.actions.replies // [])[] | select(.comment_id | tostring | IN($known[]) | not)]
+            | ((.review_comments // []) | map(tostring)) as $seen
+            | [(.actions.replies // [])[] | .comment_id | tostring
+               | select((IN($seen[]) and IN($known[])) | not)]
             | length' "${handoff}")
           if [ "${rejected}" -gt 0 ]; then
-            echo "::warning title=Entries ignored::${rejected} replies name no review comment on this pull request."
+            echo "::warning title=Entries ignored::${rejected} replies name no review comment from the snapshot on this pull request."
           fi
           while IFS= read -r reply; do
             [ -n "${reply}" ] || continue
@@ -651,8 +656,12 @@ jobs:
               if secret and any(secret in data or secret in json.dumps(actions).encode() for data in contents):
                   sys.exit("::error title=Not handed over::The changes or replies hold a credential.")
           os.makedirs(os.path.join(temp, "handoff"), exist_ok=True)
+          # The publish job replies only to these: the review comments Claude was
+          # given, read from the copy kept outside the checkout.
+          with open(os.path.join(temp, "feedback", "feedback.json")) as source:
+              seen = [c["id"] for c in json.load(source).get("review_comments", [])]
           with open(os.path.join(temp, "handoff", "changes.json"), "w") as out:
-              json.dump({"files": files, "actions": actions}, out)
+              json.dump({"files": files, "actions": actions, "review_comments": seen}, out)
           PY
           BASE="${base}" python3 -I "${RUNNER_TEMP}/collect.py" before
           echo "start=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
