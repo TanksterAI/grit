@@ -296,6 +296,11 @@ jobs:
 
           index = os.path.join(tempfile.mkdtemp(), "index")
           git("read-tree", start, GIT_INDEX_FILE=index)
+          # check-attr answers with these two words when no filter applies, so a driver
+          # that carries either name cannot be told apart. None may be configured.
+          if any(key.startswith((b"filter.unspecified.", b"filter.unset."))
+                 for key in git("config", "--list", "--name-only", "-z").split(b"\0")):
+              refuse("A filter has a reserved name.")
           for path, (mode, content) in checked.items():
               # A file that needs a filter is not stored, since that runs a program.
               if git("check-attr", "-z", "filter", "--", path).split(b"\0")[2] not in (
