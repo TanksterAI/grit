@@ -1,8 +1,8 @@
 # The one leg of the org-wide agent pipeline still in this repository: the auto-merge switch.
 #
 # Pull requests are reviewed by the Tankster Cerberus Review GitHub App, so there is no
-# review workflow here. The Claude feedback and conflict-sweep jobs were removed: their
-# Claude steps never ran, because no Anthropic credential is configured.
+# review workflow here. The Claude feedback and conflict-sweep jobs were removed: they never
+# did any work, because no Anthropic credential is configured.
 #
 # The top-level permissions block stays empty: a job states what it needs, and it must
 # grant at least what the workflow it calls declares, or the run fails at startup.
@@ -21,35 +21,10 @@ concurrency:
 permissions: {}
 
 jobs:
-  # Gated on a repository variable that does not exist, so this job does not
-  # run. That is not caution for its own sake -- auto-merge is genuinely unsafe
-  # on this account today, and the first real run proved it.
-  #
-  # On 2026-09-01 this job executed for the first time anywhere in the org
-  # (agent-os PR #4) and failed with `Resource not accessible by integration
-  # (mergePullRequest)`. Note the mutation named: `mergePullRequest` is the
-  # IMMEDIATE merge, not `enablePullRequestAutoMerge`. That is documented gh
-  # behaviour, not a local quirk -- cli/cli#13880 (open, filed 2026-07-14
-  # against gh 2.96.0) reports that `gh pr merge --auto` merges outright when a
-  # PR has no pending required checks.
-  #
-  # On these repositories there can BE no pending required checks. GitHub's
-  # docs are explicit: rulesets are "available in public repositories with
-  # GitHub Free and GitHub Free for organizations, and in public and private
-  # repositories with GitHub Pro, GitHub Team, and GitHub Enterprise Cloud."
-  # These repositories are private on Free. `main` is unprotected, no status
-  # check can be required, and so `--auto` does not degrade to auto-merge --
-  # it merges on contact, every time.
-  #
-  # The only thing that stopped an unreviewed PR whose own `test` job had
-  # FAILED from landing on main was this job's `contents: read` scope. A
-  # permission grant, by accident, doing the work of a gate.
-  #
-  # Do NOT set AUTO_MERGE_ENABLED until BOTH are true:
-  #   1. the org is on a plan where rulesets cover private repositories, and
-  #   2. a ruleset requires this repo's CI check to pass.
-  # Until then merging is a human act, which for a single founder costs one
-  # click and buys the only review that currently exists.
+  # Off: it is gated on a repository variable that is not set. `gh pr merge --auto`
+  # merges at once when the base branch has no pending required check (cli/cli#13880),
+  # so turn it on only with the owner's yes, and only where the base branch's rules
+  # require the checks that must pass first.
   auto-merge-gate:
     if: >-
       vars.AUTO_MERGE_ENABLED == 'true' &&
