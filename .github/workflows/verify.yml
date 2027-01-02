@@ -53,6 +53,18 @@ jobs:
           fi
           echo "no unqualified sandbox claim"
 
+  pr-policy:
+    # The size limit (TanksterAI/.github): blocks through ci-gate. A size/override waiver
+    # added after the run needs a new push to be read.
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: TanksterAI/.github/.github/workflows/pr-policy.yml@5172652203392d289449f577b9eff22d9a136d3d # TanksterAI/.github#156
+    with:
+      lane: enforce
+      standards-ref: 5172652203392d289449f577b9eff22d9a136d3d
+      runs-on: ubuntu-latest
+
   # The one check the org-wide `ci-gate` ruleset requires. It passes only when every
   # CI job listed in `needs` succeeded or was deliberately skipped, so the org rule
   # never needs to know this repo's job names. Add new CI jobs to `needs`.
@@ -62,7 +74,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [ci, guard-sandbox-claim]
+    needs: [ci, guard-sandbox-claim, pr-policy]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 2
     steps:
